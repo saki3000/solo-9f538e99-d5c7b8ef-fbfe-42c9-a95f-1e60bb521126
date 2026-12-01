@@ -98,3 +98,48 @@ async def test_full_drill_flow_via_api(client):
     r = await c.post("/api/reset", json={})
     assert r.json()["clock"] == 0
     assert r.json()["ext_state"] == "idle"
+
+
+async def test_dtmf_endpoints_via_api(client):
+    c = client
+    await c.post("/api/dial", json={})
+
+    # 输入四位分机号 + #
+    r = await c.post("/api/dtmf", json={"digits": "1234#"})
+    assert r.status_code == 200
+    d = r.json()["call"]["dtmf"]
+    assert d["peer_recorded"] == "1234#"
+    assert d["peer_submissions"] == ["1234"]
+    assert d["pending_cseq"] is None
+
+    # 丢回包 → 首键未确认 → 重发沿用 CSeq → 对端只录一次
+    r = await c.post("/api/dtmf/drop", json={"drop": True})
+    assert r.status_code == 200
+    r = await c.post("/api/dtmf", json={"digits": "5678#"})
+    snap = r.json()
+    # 第二批首键 5 已发出但未确认；其余 678# 排队等待
+    assert snap["call"]["dtmf"]["pending_cseq"] is not None
+    assert snap["call"]["dtmf"]["peer_recorded"] == "1234#5"
+
+    r = await c.post("/api/dtmf/resend", json={})
+    assert r.status_code == 200
+    d = r.json()["call"]["dtmf"]
+    # 整笔 5678# 只录入一次
+    assert d["peer_recorded"] == "1234#5678#"
+    assert d["peer_submissions"] == ["1234", "5678"]
+    assert d["pending_cseq"] is None
+
+    # 无待确认键时重发 → 409
+    r = await c.post("/api/dtmf/resend", json={})
+    assert r.status_code == 409
+
+    # 非法按键 → 422
+    r = await c.post("/api/dtmf", json={"digits": "12a4"})
+    assert r.status_code == 422
+    r = await c.post("/api/dtmf", json={"digits": ""})
+    assert r.status_code == 422
+
+    # 没有通话时输入 → 409
+    await c.post("/api/reset", json={})
+    r = await c.post("/api/dtmf", json={"digits": "1234#"})
+    assert r.status_code == 409

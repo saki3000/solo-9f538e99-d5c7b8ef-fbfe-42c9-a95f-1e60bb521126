@@ -13,6 +13,11 @@ CRLF = "\r\n"
 SESSION_EXPIRES = 90
 REFRESH_INTERVAL = SESSION_EXPIRES // 2  # 每轮过半即 45 秒
 
+# 拨号盘按键通过 SIP INFO + application/dtmf-relay 发送
+DTMF_CONTENT_TYPE = "application/dtmf-relay"
+DTMF_DURATION = 160
+DTMF_SIGNALS = set("0123456789*#")
+
 SDP_TEMPLATE = (
     "v=0\r\n"
     "o=- {tag} 1 IN IP4 {host}\r\n"
@@ -139,6 +144,30 @@ def _serialize(start_line: str, headers: dict[str, str], body: str = "") -> byte
     return head.encode()
 
 
+def parse_dtmf_relay(body: str) -> tuple[str, int | None]:
+    """解析 application/dtmf-relay 正文，返回 (signal, duration_ms)。"""
+    signal = ""
+    duration = None
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        if name == "signal":
+            signal = value
+        elif name == "duration":
+            try:
+                duration = int(value)
+            except ValueError:
+                duration = None
+    return signal, duration
+
+
+def build_dtmf_relay_body(signal: str, duration: int = DTMF_DURATION) -> str:
+    return f"Signal={signal}\r\nDuration={duration}\r\n"
+
+
 def build_request(
     method: str,
     ruri: str,
@@ -154,6 +183,8 @@ def build_request(
     contact: str = "",
     session_expires: int | None = None,
     sdp_owner: str = "",
+    content_type: str = "",
+    body: str = "",
 ) -> bytes:
     to_header = to_uri + (f";tag={to_tag}" if to_tag else "")
     headers = {
@@ -168,12 +199,13 @@ def build_request(
     }
     if contact:
         headers["Contact"] = contact
-    body = ""
+    if content_type:
+        headers["Content-Type"] = content_type
     if method == "INVITE":
         headers["Session-Expires"] = f"{session_expires};refresher=uac"
         headers["Min-SE"] = "90"
         headers["Content-Type"] = "application/sdp"
-        headers["Allow"] = "INVITE, ACK, BYE, CANCEL, OPTIONS"
+        headers["Allow"] = "INVITE, ACK, BYE, CANCEL, OPTIONS, INFO"
         body = SDP_TEMPLATE.format(tag=sdp_owner or from_tag, host=via_host)
     return _serialize(f"{method} {ruri} SIP/2.0", headers, body)
 

@@ -134,6 +134,27 @@
     </div>
 
     <div class="panel">
+      <h2>分机号按键（SIP INFO · dtmf-relay）</h2>
+      <label>四位分机号，按 # 交给 IVR（也可输入 * 等）</label>
+      <div class="row">
+        <input type="text" id="digits" inputmode="numeric" maxlength="16"
+               placeholder="例如 1234#">
+        <button class="primary" id="btnSubmitDigits">提交号码</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="btnResendDigit" class="warn">重发未确认的键</button>
+      </div>
+      <div class="toggle" style="margin-top:10px">
+        <input type="checkbox" id="dropChk">
+        <label for="dropChk" style="margin:0">让对端丢掉下一条 INFO 的 200 OK</label>
+      </div>
+      <div class="small" style="margin-top:8px">
+        同一笔提交内，上一键收到 200 OK 后才按输入顺序发下一键；重发沿用原 Call-ID / CSeq，对端只录入一次。
+      </div>
+      <div id="dtmfBox" style="margin-top:10px"></div>
+    </div>
+
+    <div class="panel">
       <h2>对端刷新答复控制</h2>
       <div class="toggle">
         <input type="checkbox" id="holdChk">
@@ -239,6 +260,44 @@ function renderCall(call) {
   `;
 }
 
+function renderDtmf(s) {
+  const c = s.call;
+  const d = c && c.dtmf ? c.dtmf : null;
+  let out = "";
+  if (d) {
+    const pending = d.pending_signal
+      ? `<span class="warn2">等待确认：${esc(d.pending_signal)}（CSeq ${d.pending_cseq}）</span>`
+      : `<span class="ok">无待确认键</span>`;
+    out += `<div class="kv">
+      <span class="k">对端实收</span><span class="v ok">${esc(d.peer_recorded) || "（空）"}</span>
+      <span class="k">IVR 提交</span><span class="v">${d.peer_submissions.length ? esc(d.peer_submissions.join(" / ")) : "（未提交）"}</span>
+      <span class="k">当前窗口</span><span class="v">${pending}</span>
+    </div>`;
+    const batches = (d.batches || []).map((b) => {
+      const entries = b.entries.map((e) => {
+        const cls = e.state === "delivered" ? "ok"
+          : e.state === "dropped" ? "err"
+          : e.state === "inflight" ? "warn2" : "small";
+        const label = e.state === "delivered" ? "已确认"
+          : e.state === "inflight" ? "等待确认" : e.state === "dropped" ? "已丢弃" : "排队中";
+        return `<tr><td>${esc(e.signal)}</td><td>${e.cseq == null ? "—" : "CSeq " + e.cseq}</td>
+                <td class="${cls}">${label}</td><td class="small">${esc(e.outcome || "")}</td></tr>`;
+      }).join("");
+      return `<div class="small" style="margin-top:8px">号码 <b>${esc(b.digits)}</b>（提交于 t=${fmt(b.submitted_at)}${b.dropped ? "，已丢弃" : ""}）</div>
+        <table><thead><tr><th>键</th><th>CSeq</th><th>状态</th><th>结果</th></tr></thead>
+        <tbody>${entries || "<tr><td colspan=4 class=small>空</td></tr>"}</tbody></table>`;
+    }).join("");
+    out += batches || '<div class="small" style="margin-top:8px">尚无按键提交</div>';
+  } else {
+    out += '<div class="small">当前无通话，无法输入按键</div>';
+  }
+  // 已结束通话的对端实收（证明旧键不串入新通话）
+  const ended = (s.ended_calls || []).filter((x) => x.peer_recorded).map((x) =>
+    `<div class="small" style="margin-top:6px">旧通话 ${esc(x.call_id.slice(0, 16))}… 对端实收：
+     <span class="ok">${esc(x.peer_recorded)}</span></div>`).join("");
+  return out + ended;
+}
+
 function render(s) {
   $("clock").textContent = fmt(s.clock);
   const badge = $("extState");
@@ -246,8 +305,11 @@ function render(s) {
   badge.className = "badge " + s.ext_state;
   $("holdState").textContent = s.hold_peer_answers ? "开（刷新答复将被暂扣）" : "关";
   $("holdChk").checked = s.hold_peer_answers;
+  $("dropChk").checked = !!s.peer_drop_next_info ||
+    !!(s.call && s.call.dtmf && s.call.dtmf.peer_drop_info_cseq != null);
   $("parkedN").textContent = s.parked_count;
   $("callBox").innerHTML = renderCall(s.call);
+  $("dtmfBox").innerHTML = renderDtmf(s);
   $("endedBox").innerHTML = (s.ended_calls || []).map((c) =>
     `<div class="small err" style="margin-top:6px">已结束通话 ${esc(c.call_id.slice(0, 18))}…（${esc(c.end_reason)}，t=${fmt(c.ended_at)}）</div>`
   ).join("");
@@ -274,6 +336,9 @@ $("holdChk").onchange = (e) => api("/api/hold", { hold: e.target.checked });
 $("btnRelease").onclick = () => api("/api/release-parked");
 $("btnResend").onclick = () => api("/api/resend");
 $("btnReset").onclick = () => api("/api/reset");
+$("btnSubmitDigits").onclick = () => api("/api/dtmf", { digits: $("digits").value });
+$("btnResendDigit").onclick = () => api("/api/dtmf/resend");
+$("dropChk").onchange = (e) => api("/api/dtmf/drop", { drop: e.target.checked });
 
 // 轻量轮询，保证多标签/手动操作后状态同步
 setInterval(async () => {

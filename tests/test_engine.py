@@ -5,6 +5,7 @@ import pytest
 import pytest_asyncio
 
 from app.engine import DrillEngine
+from app.engine import DTMF_CSEQ_BASE
 from app.sip import SESSION_EXPIRES, REFRESH_INTERVAL, parse_message
 
 
@@ -265,3 +266,159 @@ async def test_real_udp_datagrams_on_loopback(engine):
 
     # 对端还应真实收到并处理了 re-INVITE（日志为证，走的是内核回环投递）
     assert any("收到 re-INVITE" in e.summary for e in engine.logs)
+
+
+# ---------- DTMF: 四位分机号经 SIP INFO / dtmf-relay 发送 ----------
+def _info_wire(eng):
+    """Return INFO requests actually sent ext->peer, in order."""
+    return [e for e in eng.logs
+            if e.raw and e.direction == "ext->peer" and e.raw.startswith("INFO ")]
+
+
+def _assert_one_inflight(eng):
+    """No INFO for the next key may be sent before the previous key's 200 OK
+    (a retransmission of the same unconfirmed CSeq is allowed)."""
+    pending = None
+    for e in eng.logs:
+        if not e.raw:
+            continue
+        msg = parse_message(e.raw.encode())
+        if e.direction == "ext->peer" and msg.method == "INFO":
+            if pending is not None and msg.cseq == pending:
+                continue
+            assert pending is None, f"CSeq {msg.cseq} sent while {pending} unconfirmed"
+            pending = msg.cseq
+        elif (e.direction == "peer->ext" and msg.is_response
+              and msg.cseq_method == "INFO" and msg.cseq == pending):
+            pending = None
+    assert pending is None, "仍有未确认的 INFO 未收到 200 OK"
+
+
+@pytest.mark.asyncio
+async def test_dtmf_submits_four_digits_and_hash(engine):
+    await engine.dial()
+    await engine.submit_dtmf("1234#")
+    call = engine.call
+    # 对端按输入顺序实收 1,2,3,4,#，且 # 触发一次提交
+    assert "".join(call.peer_recorded) == "1234#"
+    assert call.peer_submissions == ["1234"]
+    assert call.pending_cseq is None
+    assert all(e.state == "delivered"
+               for b in call.dtmf_batches for e in b.entries)
+    infos = _info_wire(engine)
+    assert len(infos) == 5
+    for e in infos:
+        msg = parse_message(e.raw.encode())
+        assert msg.headers.get("Content-Type") == "application/dtmf-relay"
+        assert "Signal=" in msg.body
+        assert msg.call_id == call.call_id
+    # CSeq 严格递增
+    cseqs = [parse_message(e.raw.encode()).cseq for e in infos]
+    assert cseqs == sorted(cseqs) and len(set(cseqs)) == 5
+    _assert_one_inflight(engine)
+
+
+@pytest.mark.asyncio
+async def test_dtmf_next_key_waits_for_first_200(engine):
+    await engine.dial()
+    await engine.submit_dtmf("12")
+    # 第一键确认为止，第二键都不得发出
+    infos = _info_wire(engine)
+    assert len(infos) == 2  # 两键各自 200 均已到达后才继续
+    order = []
+    for e in engine.logs:
+        if not e.raw:
+            continue
+        msg = parse_message(e.raw.encode())
+        if e.direction == "ext->peer" and msg.method == "INFO":
+            order.append(("INFO", msg.cseq))
+        if e.direction == "peer->ext" and msg.cseq_method == "INFO":
+            order.append(("OK", msg.cseq))
+    # 每个 INFO 后紧跟同 CSeq 的 200，才出现下一个 INFO
+    assert order[:2] == [("INFO", DTMF_CSEQ_BASE), ("OK", DTMF_CSEQ_BASE)]
+    assert order[2] == ("INFO", DTMF_CSEQ_BASE + 1)
+
+
+@pytest.mark.asyncio
+async def test_dtmf_dropped_reply_then_resend_records_once(engine):
+    await engine.dial()
+    # 让对端丢掉下一条 INFO 的 200 OK（当前通话）
+    await engine.set_drop_next_info(True)
+    await engine.submit_dtmf("1234#")
+    call = engine.call
+    # 只有第一键发出且未确认；其余键全部排队，绝不越过未确认键
+    assert call.pending_cseq == DTMF_CSEQ_BASE
+    assert len(_info_wire(engine)) == 1
+    assert "".join(call.peer_recorded) == "1"   # 对端已录入一次（即使丢了回包）
+
+    # 重发未确认的第一键：沿用原 Call-ID 与 CSeq
+    await engine.resend_dtmf()
+    call = engine.call
+    resent = _info_wire(engine)[1:2]
+    assert len(resent) == 1
+    msg = parse_message(resent[0].raw.encode())
+    assert msg.cseq == DTMF_CSEQ_BASE and msg.call_id == call.call_id
+    # 重发让对端按 (Call-ID,CSeq) 去重：整笔号码只录入/提交一次
+    assert "".join(call.peer_recorded) == "1234#"
+    assert call.peer_submissions == ["1234"]
+    assert any("对端忽略重复 INFO" in e.summary for e in engine.logs)
+    assert call.pending_cseq is None
+    _assert_one_inflight(engine)
+
+
+@pytest.mark.asyncio
+async def test_dtmf_duplicate_reply_does_not_confirm_next(engine):
+    from app.sip import build_response
+    await engine.dial()
+    await engine.set_drop_next_info(True)
+    await engine.submit_dtmf("1234#")
+    call = engine.call
+    await engine.resend_dtmf()       # 确认第一键，队列继续走完
+    assert "".join(call.peer_recorded) == "1234#"
+    # 再次投递第一键的 200 OK（重复答复）：只记一次、不确认别的键
+    first = parse_message(next(e.raw.encode() for e in _info_wire(engine)
+                               if "Signal=1" in e.raw))
+    dup = build_response(first, status=200, reason="OK", contact=engine.peer_uri)
+    recorded_before = "".join(call.peer_recorded)
+    engine._send("peer", dup)
+    await asyncio.sleep(0); await asyncio.sleep(0); await asyncio.sleep(0)
+    assert "".join(call.peer_recorded) == recorded_before == "1234#"
+    assert any("重复 INFO 200 OK" in e.summary for e in engine.logs)
+    assert call.pending_cseq is None
+
+
+@pytest.mark.asyncio
+async def test_dtmf_expiry_drops_queue_and_isolates_new_call(engine):
+    await engine.set_drop_next_info(True)
+    await engine.dial()
+    await engine.submit_dtmf("1234#")
+    old = engine.call
+    assert old.pending_cseq == DTMF_CSEQ_BASE
+    assert "".join(old.peer_recorded) == "1"
+    # 暂扣刷新答复直到到期：释放分机并丢弃未发出的键
+    await engine.set_hold(True)
+    await engine.advance(200)
+    assert old.ended and old.end_reason == "session-expired"
+    assert engine.ext_state == "idle"
+    states = [e.state for b in old.dtmf_batches for e in b.entries]
+    assert states.count("dropped") == 5
+    assert old.pending_cseq is None
+    assert any("未发出的键已丢弃" in e.summary for e in engine.logs)
+
+    # 重拨新通话：旧键/旧答复不得影响新通话
+    await engine.dial()
+    new = engine.call
+    assert new.call_id != old.call_id
+    # 把旧通话未确认的 INFO 原样打到对端：应被丢弃不录入
+    old_info = next(e.raw.encode() for e in engine.logs
+                    if e.raw and e.raw.startswith("INFO ") and e.call_id == old.call_id)
+    engine._send("ext", old_info)
+    await asyncio.sleep(0); await asyncio.sleep(0); await asyncio.sleep(0)
+    assert "".join(new.peer_recorded) == ""
+    assert any("已结束/陌生通话的 INFO" in e.summary for e in engine.logs)
+
+    await engine.submit_dtmf("5678#")
+    assert "".join(new.peer_recorded) == "5678#"
+    assert new.peer_submissions == ["5678"]
+    assert "".join(old.peer_recorded) == "1"   # 旧通话保持原样
+    assert old.peer_submissions == []

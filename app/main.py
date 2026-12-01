@@ -41,6 +41,14 @@ class HoldBody(BaseModel):
     hold: bool
 
 
+class DigitsBody(BaseModel):
+    digits: str = Field(default="", description="要输入的分机号，例如 1234#")
+
+
+class DropBody(BaseModel):
+    drop: bool
+
+
 @app.get("/api/state")
 async def get_state():
     return engine.snapshot()
@@ -75,6 +83,29 @@ async def resend():
         return await engine.resend_last_answer()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/dtmf")
+async def dtmf(body: DigitsBody):
+    try:
+        return await engine.submit_dtmf(body.digits)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/dtmf/resend")
+async def dtmf_resend():
+    try:
+        return await engine.resend_dtmf()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/dtmf/drop")
+async def dtmf_drop(body: DropBody):
+    return await engine.set_drop_next_info(body.drop)
 
 
 @app.post("/api/reset")
